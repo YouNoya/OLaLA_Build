@@ -2,6 +2,11 @@ from fastapi import FastAPI, BackgroundTasks
 from app.core import security
 from app.services import collection, analysis, verification
 from app.services.preprocessing import preprocessing_service
+from app.database import models
+from app.database.database import engine
+
+# Initialize Database Tables
+models.Base.metadata.create_all(bind=engine)
 
 app = FastAPI()
 

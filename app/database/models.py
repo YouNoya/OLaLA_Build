@@ -10,3 +10,12 @@ class Log(Base):
     timestamp = Column(DateTime(timezone=True), server_default=func.now())
     action = Column(String)
     details = Column(Text)
+
+class WikipediaPage(Base):
+    __tablename__ = "wiki_pages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String, index=True)
+    content = Column(Text)
+    url = Column(String)
+    last_updated = Column(DateTime(timezone=True), server_default=func.now())

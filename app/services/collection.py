@@ -6,7 +6,9 @@ import json
 import re
 from typing import List, Dict
 from app.core.config import settings
-from app.core.llm_client import llm_client
+from app.core.llm_client import llm_client # 임베딩 생성용
+
+
 
 class CollectionService:
     async def collect_evidence(self, text: str) -> List[Dict]:
@@ -140,35 +142,56 @@ class CollectionService:
 
     async def _search_wikipedia(self, query: str) -> List[Dict]:
         """
-        Wikipedia 검색 (Async wrapper)
+        Wikipedia 검색 (HNSW Vector Search)
         """
-        # wikipedia.set_lang("ko") # Global setting side-effect 주의
         loop = asyncio.get_running_loop()
-        
-        try:
-            def search_sync():
-                wikipedia.set_lang("ko")
-                results = []
-                try:
-                    search_res = wikipedia.search(query, results=1)
-                    if not search_res: return []
-                    title = search_res[0]
-                    summary = wikipedia.summary(title, sentences=2)
-                    url = wikipedia.page(title).url
-                    results.append({
-                        "source": "Wikipedia",
-                        "title": title,
-                        "snippet": summary,
-                        "url": url
-                    })
-                except:
-                    pass
-                return results
+        results = []
 
-            return await loop.run_in_executor(None, search_sync)
+        # Lazy imports
+        from app.database.database import SessionLocal
+        from app.database.models import WikipediaPage
+        from sqlalchemy import text # SQL 실행용
+
+        try:
+            # 1. Query Embedding
+            query_vector = await llm_client.get_embedding(query)
+            if not query_vector:
+                print("Vector embedding failed.")
+                return []
+
+            # 2. HNSW Search (Cosine Distance)
+            def query_db():
+                db = SessionLocal()
+                try:
+                    # <=> 연산자: Cosine Distance (pgvector)
+                    # 거리(distance)가 가까울수록 유사함
+                    sql = text("""
+                        SELECT title, content, url, (embedding <=> :vector) as distance
+                        FROM wiki_pages
+                        ORDER BY embedding <=> :vector
+                        LIMIT :top_k
+                    """)
+                    
+                    rows = db.execute(sql, {"vector": str(query_vector), "top_k": 3}).fetchall()
+                    
+                    return [{
+                        "source": "Wikipedia (Vector)",
+                        "title": row.title,
+                        "snippet": row.content[:300] + "..." if row.content else "",
+                        "url": row.url,
+                        # "score": 1 - row.distance # 필요 시 유사도 점수로 변환
+                    } for row in rows]
+                finally:
+                    db.close()
+
+            db_results = await loop.run_in_executor(None, query_db)
+            if db_results:
+                return db_results
+
         except Exception as e:
-            # print(f"Wiki search error: {e}")
-            return []
+            print(f"Wiki Vector search error: {e}")
+            
+        return []
 
     async def _score_evidence(self, original_text: str, candidates: List[Dict]) -> List[Dict]:
         """

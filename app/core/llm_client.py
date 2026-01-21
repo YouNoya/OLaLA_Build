@@ -84,6 +84,22 @@ class LLMClient:
             print(f"OpenAI API Error: {str(e)}")
             return {"error": f"OpenAI Error: {str(e)}"}
 
+    async def get_embedding(self, text: str) -> list[float]:
+        """
+        OpenAI Embeddings API 호출 (text-embedding-3-small)
+        """
+        try:
+            # 줄바꿈 등은 공백으로 치환하는 것이 일반적
+            text = text.replace("\n", " ")
+            response = await self.openai_client.embeddings.create(
+                input=[text],
+                model="text-embedding-3-small"
+            )
+            return response.data[0].embedding
+        except Exception as e:
+            print(f"Embedding Error: {e}")
+            return []
+
     async def close(self):
         """리소스 정리"""
         await self.http_client.aclose()
