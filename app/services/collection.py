@@ -1,0 +1,226 @@
+import httpx
+import wikipedia
+import asyncio
+import random
+import json
+import re
+from typing import List, Dict
+from app.core.config import settings
+from app.core.llm_client import llm_client
+
+class CollectionService:
+    async def collect_evidence(self, text: str) -> List[Dict]:
+        """
+        [Phase 2: 수집 및 평가]
+        1. Query Generation (TT-Agent)
+        2. Async Search (Google + Wiki)
+        3. Evidence Scoring (SLM Cross-Encoder)
+        """
+        # 1. 쿼리 생성 (QueryGen)
+        queries = await self._generate_queries(text)
+        print(f"[Phase 2] Generated queries: {queries}")
+        
+        # 2. 비동기 검색 (Async Collection)
+        search_tasks = []
+        for query in queries:
+            search_tasks.append(self._search_google(query))
+            search_tasks.append(self._search_wikipedia(query))
+        
+        raw_results_nested = await asyncio.gather(*search_tasks)
+        
+        # 결과 평탄화 (Flatten)
+        candidates = []
+        for result_set in raw_results_nested:
+            if result_set:
+                candidates.extend(result_set)
+        
+        # 중복 제거 (URL 기준)
+        unique_candidates = {c['url']: c for c in candidates}.values()
+        
+        # 3. 관련성 평가 (EvidenceScorer)
+        scored_evidence = await self._score_evidence(text, list(unique_candidates))
+        
+        # 4. Top-K 필터링 (Score >= 3.0)
+        valid_evidence = [e for e in scored_evidence if e['score'] >= 3.0]
+        # 점수 역순 정렬
+        valid_evidence.sort(key=lambda x: x['score'], reverse=True)
+        
+        return valid_evidence[:5] # Top-5 반환
+
+    async def _generate_queries(self, text: str) -> List[str]:
+        """
+        3.2 TT-Agent (QueryGen): 다양한 관점의 검색 쿼리 생성
+        """
+        prompt = f"""
+        당신은 팩트체크를 위한 전문 검색 쿼리 생성기(Task Transformer Agent)입니다.
+        주어진 텍스트의 사실 여부를 검증하기 위해 필요한 '다각적인 검색어' 3~5개를 생성하세요.
+        
+        텍스트: {text[:500]}
+        
+        생성 지침:
+        1. 핵심 키워드 조합 (예: "비트코인 ETF 승인")
+        2. 동의어 및 문맥 확장 (예: "SEC 가상화폐 규제 발표")
+        3. 반박 가능성 고려 (예: "비트코인 ETF 승인 가짜뉴스", "SEC 해킹")
+        
+        출력 형식: JSON Array ["query1", "query2", "query3"] 형태로만 출력하세요.
+        """
+        
+        # LLM Client 사용
+        try:
+            result = await llm_client.generate_with_slm(
+                model="glm4b", 
+                prompt=prompt, 
+                schema={"type": "array"}
+            )
+            
+            # 결과가 dict이고 'response' 키에 JSON string이 있거나, 
+            # 혹은 이미 list일 수 있음 (LLMClient 구현에 따라 다름)
+            # LLMClient 구현상: returns json.loads(content) or {"raw_content": ...}
+            
+            # 만약 result가 리스트라면 바로 반환
+            if isinstance(result, list):
+                return result
+                
+            # 만약 dict라면 (Ollama style)
+            if isinstance(result, dict):
+                # keywords 키에 담겨올 수도 있고, 그냥 리스트일 수도 있음
+                # 프롬프트에서 JSON Array를 요구했으므로 확인 필요
+                if "response" in result:
+                    try:
+                         return json.loads(result["response"])
+                    except:
+                        pass
+                
+                # 키워드 필드가 있는지 확인
+                for key in ["queries", "keywords", "result"]:
+                    if key in result and isinstance(result[key], list):
+                        return result[key]
+                        
+            return [text[:30]] # Fallback
+            
+        except Exception as e:
+            print(f"QueryGen failed: {e}")
+            return [text[:30]]
+
+    async def _search_google(self, query: str) -> List[Dict]:
+        """
+        4.1.1 검색 API 호출 및 비동기 처리
+        """
+        if not settings.GOOGLE_API_KEY or not settings.GOOGLE_SEARCH_ENGINE_ID:
+            # print("Google Search API Key missing.")
+            return []
+
+        url = "https://www.googleapis.com/customsearch/v1"
+        params = {
+            "key": settings.GOOGLE_API_KEY,
+            "cx": settings.GOOGLE_SEARCH_ENGINE_ID,
+            "q": query,
+            "num": 3
+        }
+        
+        try:
+            # Rate Limiting (간단한 sleep)
+            await asyncio.sleep(random.uniform(0.1, 0.5))
+            
+            async with httpx.AsyncClient() as client:
+                response = await client.get(url, params=params, timeout=10.0)
+                if response.status_code == 200:
+                    data = response.json()
+                    items = data.get("items", [])
+                    return [{
+                        "source": "Google",
+                        "title": item.get('title'),
+                        "snippet": item.get('snippet'),
+                        "url": item.get('link')
+                    } for item in items]
+        except Exception as e:
+            print(f"Google search error for '{query}': {e}")
+            
+        return []
+
+    async def _search_wikipedia(self, query: str) -> List[Dict]:
+        """
+        Wikipedia 검색 (Async wrapper)
+        """
+        # wikipedia.set_lang("ko") # Global setting side-effect 주의
+        loop = asyncio.get_running_loop()
+        
+        try:
+            def search_sync():
+                wikipedia.set_lang("ko")
+                results = []
+                try:
+                    search_res = wikipedia.search(query, results=1)
+                    if not search_res: return []
+                    title = search_res[0]
+                    summary = wikipedia.summary(title, sentences=2)
+                    url = wikipedia.page(title).url
+                    results.append({
+                        "source": "Wikipedia",
+                        "title": title,
+                        "snippet": summary,
+                        "url": url
+                    })
+                except:
+                    pass
+                return results
+
+            return await loop.run_in_executor(None, search_sync)
+        except Exception as e:
+            # print(f"Wiki search error: {e}")
+            return []
+
+    async def _score_evidence(self, original_text: str, candidates: List[Dict]) -> List[Dict]:
+        """
+        4.2 EvidenceScorer (SLM1): 관련성 점수 (Relevance Score, 0~5) 산출
+        """
+        scored_candidates = []
+        
+        # 배치 처리가 이상적이지만, 여기선 개별 처리 (SLM 부하 고려)
+        for cand in candidates[:10]:
+            prompt = f"""
+            [Evidence Scoring Task]
+            다음 '주장'과 '증거 조각'의 관련성을 0점에서 5점 사이로 평가하세요.
+            
+            주장: {original_text[:200]}...
+            증거: {cand['snippet']}
+            
+            평가 기준:
+            0점: 전혀 관계없음
+            3점: 주제는 같으나 검증에 결정적이지 않음
+            5점: 주장을 명확히 지지하거나 반박하는 핵심 근거임
+            
+            출력 형식: 점수(숫자)만 출력하세요. 예: 4
+            """
+            
+            score = 0
+            try:
+                # LLM Client 사용
+                result_json = await llm_client.generate_with_slm(
+                    model="glm4b",
+                    prompt=prompt
+                )
+                
+                # LLMClient가 {"response": "..."} 형태나 {"raw_content": "..."}를 반환
+                if "response" in result_json:
+                     ans = str(result_json["response"])
+                elif "raw_content" in result_json:
+                     ans = str(result_json["raw_content"])
+                else:
+                     ans = "0"
+
+                # 숫자 추출
+                match = re.search(r'\d', ans)
+                if match:
+                    score = int(match.group())
+            except Exception as e:
+                # print(f"Scoring failed: {e}")
+                pass 
+            
+            cand['score'] = score
+            scored_candidates.append(cand)
+            
+        return scored_candidates
+
+collection_service = CollectionService()
+
