@@ -9,6 +9,8 @@ httpx
 openai
 numpy
 wikipedia
-
-
+pgvector
 beautifulsoup4
+uuid-utils
+psutil
+websockets

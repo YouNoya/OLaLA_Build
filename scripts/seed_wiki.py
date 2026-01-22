@@ -8,6 +8,8 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.database import models
 from app.database.database import SessionLocal, engine
+from app.core.llm_client import llm_client
+from app.core.utils import generate_uuidn7
 
 # Init DB Tables just in case
 models.Base.metadata.create_all(bind=engine)
@@ -20,7 +22,7 @@ CATEGORIES = [
     "코로나19", "백신"
 ]
 
-def seed_database():
+async def seed_database():
     print(f"🚀 Starting Wiki Seeding for {len(CATEGORIES)} keywords...")
     wikipedia.set_lang("ko")
     db = SessionLocal()
@@ -45,14 +47,25 @@ def seed_database():
             
             # Get Content
             page = wikipedia.page(title)
+            
+            # Generate embedding using Ollama
+            print(f"    [EMBED] Generating embedding for: {title}")
+            embedding = await llm_client.get_embedding(page.content[:1000])  # Use first 1000 chars
+            
+            if not embedding:
+                print(f"    [WARN] Failed to generate embedding, skipping {title}")
+                continue
+            
             new_page = models.WikipediaPage(
+                id=generate_uuidn7(),
                 title=title,
-                content=page.content, # Full content
-                url=page.url
+                content=page.content,  # Full content
+                url=page.url,
+                embedding=embedding
             )
             db.add(new_page)
             db.commit()
-            print(f"    [OK] Saved: {title} ({len(page.content)} chars)")
+            print(f"    [OK] Saved: {title} ({len(page.content)} chars, {len(embedding)}-dim embedding)")
             count += 1
             
         except Exception as e:
@@ -63,4 +76,4 @@ def seed_database():
     print(f"\n✅ Seeding Completed! Added {count} new pages.")
 
 if __name__ == "__main__":
-    seed_database()
+    asyncio.run(seed_database())

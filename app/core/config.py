@@ -1,4 +1,5 @@
 from pydantic_settings import BaseSettings
+from pydantic import Field
 
 class Settings(BaseSettings):
     PROJECT_NAME: str = "OLaLA"
@@ -13,15 +14,24 @@ class Settings(BaseSettings):
 
     MAX_REWORK_LIMIT: int = 3
 
-    # OpenAI
-    OPENAI_API_KEY: str
 
-    # Google Search
+
+    # Naver Search
+    NAVER_CLIENT_ID: str | None = None
+    NAVER_CLIENT_SECRET: str | None = None
+
+    # Google Search (Deprecated)
     GOOGLE_API_KEY: str | None = None
     GOOGLE_SEARCH_ENGINE_ID: str | None = None
 
     # SLM Engine
-    SLM_ENGINE_URL: str = "http://slm-engine:11434/api/generate"
+    SLM_ENGINE_URL: str = Field(default="http://localhost:11434/api/generate")
+    SLM_MODEL: str = Field(default="mistral")
+    SLM_EMBEDDING_MODEL: str = Field(default="nomic-embed-text")
+    EMBEDDING_DIMENSION: int = Field(default=768)
+    
+    # Naver Search API
+    NAVER_CLIENT_ID: str | None = None
 
     @property
     def DATABASE_URL(self) -> str:

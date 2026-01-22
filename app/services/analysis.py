@@ -56,13 +56,15 @@ async def _run_verifier_agent(claim: str, evidence: list, role: str, stance: str
     
     try:
         # LLM Client (SLM) 호출
-        result = await llm_client.generate_with_slm(
-            model="glm4b",
-            prompt=prompt
+        result = await llm_client.generate_response(
+            model=None,  # Use default from settings.SLM_MODEL
+            system_prompt=f"You are a {role} analyzing the claim.",
+            user_content=prompt,
+            json_mode=False
         )
         
-        if "response" in result:
-             return str(result["response"])
+        if "content" in result:
+             return str(result["content"])
         elif "raw_content" in result:
              return str(result["raw_content"])
              
@@ -123,9 +125,11 @@ async def _run_llm_judge(claim: str, evidence: list, draft_a: str, draft_b: str,
     """
     
     try:
-        # LLM Client (OpenAI) 호출
-        return await llm_client.generate_with_openai(
-            model="gpt-4-turbo",
+        # LLM Client (SLM) 호출 (비용 절감을 위해 무료 로컬 모델 사용)
+        full_prompt = f"{system_prompt}\n\n[입력 데이터]\n{user_content}"
+        
+        return await llm_client.generate_response(
+            model=None,  # Use default from settings.SLM_MODEL
             system_prompt=system_prompt,
             user_content=user_content,
             json_mode=True

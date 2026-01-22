@@ -1,55 +1,117 @@
-from fastapi import FastAPI, BackgroundTasks
+from fastapi import FastAPI, BackgroundTasks, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy.orm import Session
 from app.core import security
-from app.services import collection, analysis, verification
-from app.services.preprocessing import preprocessing_service
+from app.services.orchestrator import orchestrator_service
 from app.database import models
-from app.database.database import engine
+from app.database.database import engine, SessionLocal
+from app.core.system_metrics import SystemMetrics
+import json
+import asyncio
 
 # Initialize Database Tables
 models.Base.metadata.create_all(bind=engine)
 
 app = FastAPI()
 
+# Dependency
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
 @app.post("/v1/fact-check")
 async def start_fact_check(data: dict, background_tasks: BackgroundTasks):
-    # Stage 1: 보안 처리 및 ID 부여
     request_id = security.generate_uuidv7()
-    safe_text = security.mask_pii(data['text'])
+    safe_text = security.mask_pii(data.get('text', ''))
+    model = data.get('model', None)  # Optional: user-selected model
     
-    # 백그라운드에서 전체 파이프라인 실행
-    background_tasks.add_task(fact_check_pipeline, request_id, safe_text)
+    if not safe_text:
+        return {"error": "Text input is required"}
+
+    background_tasks.add_task(orchestrator_service.execute_pipeline, request_id, text=safe_text, model=model)
     
     return {"id": request_id, "status": "processing"}
 
+@app.get("/v1/fact-check/{request_id}")
+def get_fact_check_result(request_id: str, db: Session = Depends(get_db)):
+    job = db.query(models.ProcessingJob).filter(models.ProcessingJob.id == request_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Result not found")
+    
+    result_data = json.loads(job.result) if job.result else None
+    
+    return {
+        "id": job.id,
+        "status": job.status,
+        "result": result_data,
+        "created_at": job.created_at
+    }
 
-async def fact_check_pipeline(request_id: str, content: str):
-    # [Stage 1] 입력 데이터 정제
+@app.websocket("/ws/fact-check")
+async def websocket_fact_check(websocket: WebSocket):
+    """
+    WebSocket endpoint for real-time fact-checking with progress updates
+    """
+    await websocket.accept()
+    metrics_task = None
+    
     try:
-        cleaned_content = await preprocessing_service.clean_content(text=content)
+        # Receive request from client
+        data = await websocket.receive_json()
+        text = data.get("text", "")
+        model = data.get("model", None)
+        
+        if not text:
+            await websocket.send_json({
+                "type": "error",
+                "message": "Text input is required"
+            })
+            await websocket.close()
+            return
+        
+        # Generate request ID
+        request_id = security.generate_uuidv7()
+        safe_text = security.mask_pii(text)
+        
+        # Start system metrics streaming in background
+        metrics_task = asyncio.create_task(
+            SystemMetrics.stream_metrics(websocket, interval=1.0)
+        )
+        
+        # Execute pipeline with progress updates
+        result = await orchestrator_service.execute_pipeline_with_progress(
+            request_id=request_id,
+            text=safe_text,
+            model=model,
+            websocket=websocket
+        )
+        
+        # Send final result
+        await websocket.send_json({
+            "type": "final_result",
+            "data": result
+        })
+        
+    except WebSocketDisconnect:
+        print("WebSocket disconnected")
     except Exception as e:
-        print(f"Preprocessing failed for {request_id}: {e}")
-        return
+        print(f"WebSocket error: {e}")
+        try:
+            await websocket.send_json({
+                "type": "error",
+                "message": str(e)
+            })
+        except:
+            pass
+    finally:
+        if metrics_task:
+            metrics_task.cancel()
+            try:
+                await metrics_task
+            except asyncio.CancelledError:
+                pass
 
-    # [Stage 2] 검증 가능성 판단
-    verifiability = await verification.assess_verifiability(cleaned_content)
-    if not verifiability.get('verifiable'):
-        print(f"Unverifiable request {request_id}: {verifiability.get('reason')}")
-        # 검증 불가 시 조기 종료 (Audit Log에 기록하는 것이 좋음 - 여기선 생략)
-        return
-
-    # 0. Evidence Collection
-    evidence = await collection.collection_service.collect_evidence(cleaned_content)
-
-    # 1. 추론계층 호출 (Inference)
-    inference_result = await analysis.analyze_claims(cleaned_content, evidence) [cite: 1039, 1303-1304]
-    
-    # 2. 판단계층 호출 (Judgment)
-    final_decision = await verification.verify_analysis(inference_result) [cite: 1147, 1301-1302]
-    
-    # 3. 배포 게이트 체크 및 재작업 판단 [cite: 183, 1356]
-    if final_decision['confidence'] < 0.85: # 임계치 미달 시 [cite: 183]
-        # 재작업(Rework) 로직 가동
-        return await retry_pipeline(request_id, content, feedback=final_decision['feedback'])
-    
-    # 4. 최종 결과 저장 (Stage 4 감사 로그) [cite: 73, 1360]
-    await save_audit_log(request_id, final_decision)
+app.mount("/", StaticFiles(directory="app/static", html=True), name="static")

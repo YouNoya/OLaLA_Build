@@ -25,3 +25,5 @@ def fact_check(
         confidence=result["confidence"],
         analysis=str(analysis)
     )
+
+

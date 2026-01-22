@@ -29,8 +29,9 @@ class PreprocessingService:
         sentences = self._split_sentences(cleaned_text)
         
         # 4. 최소 길이 검증
-        if len(cleaned_text) < 50:
-            raise HTTPException(status_code=400, detail="분석할 본문 내용이 너무 짧습니다. (50자 미만)")
+        # 4. 최소 길이 검증 (해제)
+        # if len(cleaned_text) < 10:
+        #     raise HTTPException(status_code=400, detail="분석할 본문 내용이 너무 짧습니다. (10자 미만)")
             
         return {
             "full_text": cleaned_text,
