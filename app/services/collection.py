@@ -209,63 +209,164 @@ class CollectionService:
             
         return []
 
+    async def _fetch_full_article(self, url: str) -> str:
+        """
+        기사 URL에서 전체 본문을 추출합니다.
+        """
+        try:
+            from bs4 import BeautifulSoup
+            async with httpx.AsyncClient() as client:
+                headers = {
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+                }
+                response = await client.get(url, headers=headers, timeout=10.0, follow_redirects=True)
+                
+                if response.status_code == 200:
+                    soup = BeautifulSoup(response.text, 'html.parser')
+                    
+                    # 불필요한 태그 제거
+                    for tag in soup(["script", "style", "nav", "footer", "header", "aside", "iframe"]):
+                        tag.extract()
+                    
+                    # 본문 추출 (article > main > body 순)
+                    target = soup.find("article") or soup.find("main") or soup.body
+                    if target:
+                        text = target.get_text(separator='\n', strip=True)
+                        # 최대 2000자로 제한
+                        return text[:2000]
+                        
+        except Exception as e:
+            print(f"Article fetch failed for {url}: {e}")
+        
+        return ""
+
+    async def _get_wikipedia_context(self, claim: str) -> str:
+        """
+        주장과 관련된 Wikipedia 정보를 벡터 검색으로 가져옵니다.
+        """
+        from app.database.database import SessionLocal
+        from sqlalchemy import text
+        
+        try:
+            query_vector = await llm_client.get_embedding(claim[:100])
+            if not query_vector:
+                return ""
+            
+            def query_db():
+                db = SessionLocal()
+                try:
+                    sql = text("""
+                        SELECT title, content
+                        FROM wiki_pages
+                        ORDER BY embedding <=> :vector
+                        LIMIT 2
+                    """)
+                    rows = db.execute(sql, {"vector": str(query_vector)}).fetchall()
+                    
+                    context_parts = []
+                    for row in rows:
+                        context_parts.append(f"[Wikipedia: {row.title}]\n{row.content[:500]}")
+                    
+                    return "\n\n".join(context_parts)
+                finally:
+                    db.close()
+            
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(None, query_db)
+            
+        except Exception as e:
+            print(f"Wikipedia context fetch failed: {e}")
+            return ""
+
     async def _score_evidence(self, original_text: str, candidates: List[Dict]) -> List[Dict]:
         """
-        4.2 EvidenceScorer (SLM1): 관련성 점수 (Relevance Score, 0~5) 산출
+        4.2 Enhanced EvidenceScorer: 
+        - 기사 전체 본문 읽기
+        - Wikipedia 데이터 참조하여 사실 여부 교차 검증
+        - 관련성 + 신뢰성 종합 점수 (0~5) 산출
         """
         scored_candidates = []
         
-        # 배치 처리가 이상적이지만, 여기선 개별 처리 (SLM 부하 고려)
+        # Wikipedia 참고 정보 가져오기 (한 번만 호출)
+        wiki_context = await self._get_wikipedia_context(original_text)
+        print(f"📚 Wikipedia context loaded: {len(wiki_context)} chars")
+        
         for cand in candidates[:10]:
+            # 1. 기사 전체 본문 가져오기
+            full_content = ""
+            if cand.get('url') and cand.get('source') != 'Wikipedia (Vector)':
+                full_content = await self._fetch_full_article(cand['url'])
+                if full_content:
+                    print(f"📰 Fetched article: {cand.get('title', 'Unknown')[:30]}... ({len(full_content)} chars)")
+            
+            # 본문이 없으면 snippet 사용
+            evidence_text = full_content if full_content else cand.get('snippet', '')
+            
+            # 2. Wikipedia 참조하여 종합 평가
             prompt = f"""
-            [Evidence Scoring Task]
-            다음 '주장'과 '증거 조각'의 관련성을 0점에서 5점 사이로 평가하세요.
-            
-            주장: {original_text[:200]}...
-            증거: {cand['snippet']}
-            
-            평가 기준:
-            0점: 전혀 관계없음
-            3점: 주제는 같으나 검증에 결정적이지 않음
-            5점: 주장을 명확히 지지하거나 반박하는 핵심 근거임
-            
-            출력 형식: 점수(숫자)만 출력하세요. 예: 4
-            """
+[팩트체크 증거 평가 Task]
+
+당신은 팩트체커입니다. 아래 '주장'이 '증거 기사'에 의해 얼마나 검증되는지 평가하세요.
+Wikipedia 참고 정보가 있다면 이를 기준 사실로 활용하여 증거의 신뢰성을 판단하세요.
+
+## 검증 대상 주장
+{original_text[:300]}
+
+## 증거 기사 내용
+출처: {cand.get('source', 'Unknown')}
+제목: {cand.get('title', 'Unknown')}
+본문: {evidence_text[:1000]}
+
+## Wikipedia 참고 정보 (기준 사실)
+{wiki_context[:800] if wiki_context else '(참고 정보 없음)'}
+
+## 평가 기준
+0점: 전혀 관계없거나 신뢰할 수 없는 정보
+1점: 관련은 있으나 주장 검증에 도움이 안 됨
+2점: 부분적으로 관련, 간접적 정보만 있음
+3점: 주제가 같고 일부 사실 확인 가능
+4점: 주장을 뒷받침하거나 반박하는 구체적 정보 있음
+5점: Wikipedia 정보와 일치하며 주장을 명확히 검증함
+
+## 출력
+점수(숫자)만 출력하세요. 예: 4
+"""
             
             score = 0
+            verification_note = ""
+            
             try:
-                # LLM Client 사용
                 result_json = await llm_client.generate_response(
-                    model=None,  # Use default from settings.SLM_MODEL
-                    system_prompt="You are an evidence scorer. Valid scores: 0, 1, 2, 3, 4, 5.",
+                    model=None,
+                    system_prompt="You are a fact-checker. Score evidence from 0-5 based on relevance and truthfulness.",
                     user_content=prompt,
                     json_mode=False
                 )
                 
-                # Handling Mock Response
+                # Mock Response 처리
                 if result_json.get("verification_result") == "verified":
-                    # Mock Mode detected -> Force high score to allow pipeline to proceed
                     score = 4.5
                 elif "content" in result_json:
-                     ans = str(result_json["content"]).strip()
-                     import re
-                     # 숫자만 추출
-                     match = re.search(r'\d+', ans)
-                     if match:
-                         score = float(match.group())
-                
-                # Fallback Parsing
+                    ans = str(result_json["content"]).strip()
+                    match = re.search(r'\d+', ans)
+                    if match:
+                        score = min(float(match.group()), 5.0)
                 elif "raw_content" in result_json:
-                     ans = str(result_json["raw_content"]).strip()
-                     import re
-                     match = re.search(r'\d+', ans)
-                     if match:
-                         score = float(match.group())
+                    ans = str(result_json["raw_content"]).strip()
+                    match = re.search(r'\d+', ans)
+                    if match:
+                        score = min(float(match.group()), 5.0)
                 
             except Exception as e:
                 print(f"Scoring failed: {e}")
+            
+            # 전체 본문을 가져온 경우 보너스 점수 (신뢰도 향상)
+            if full_content and len(full_content) > 200:
+                score = min(score + 0.3, 5.0)
                 
-            cand['score'] = score
+            cand['score'] = round(score, 1)
+            cand['full_content'] = full_content[:500] if full_content else None  # 저장용
+            cand['wiki_verified'] = bool(wiki_context)
             scored_candidates.append(cand)
             
         return scored_candidates
