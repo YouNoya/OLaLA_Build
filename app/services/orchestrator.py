@@ -44,20 +44,28 @@ class OrchestratorService:
             # ----------------------------------------------------------------
             logger.info(f"[{request_id}] Stage 1: Preprocessing...")
             # URL 입력이 있으면 우선시, 없으면 텍스트 사용
-            clean_data = await preprocessing_service.clean_content(url=url, text=text)
+            # request_id를 전달하여 구조화된 출력 생성
+            structured_data = await preprocessing_service.clean_content(
+                url=url, 
+                text=text,
+                request_id=request_id
+            )
             
-            cleaned_text = clean_data.get("full_text", "")
-            sentences = clean_data.get("sentences", [])
+            cleaned_text = structured_data.get("full_text", "")
+            sentences = structured_data.get("sentences", [])
+            extracted_claims = structured_data.get("extracted_claims", [])
             
             if not cleaned_text:
                 raise ValueError("Preprocessed text is empty.")
+            
+            logger.info(f"[{request_id}] Stage 1 완료: {len(extracted_claims)}개 Claim 추출됨")
 
             # ----------------------------------------------------------------
             # [Stage 2 ~ 5] Evidence Acquisition (Collection)
             # ----------------------------------------------------------------
             logger.info(f"[{request_id}] Stage 2-5: Collecting Evidence...")
-            # collect_evidence 내부에서 QueryGen -> Search -> Score -> Top-K 수행
-            evidence_pack = await collection_service.collect_evidence(cleaned_text)
+            # 구조화된 데이터 전체를 Stage 2에 전달 (Claim, Baseline, 메타데이터 포함)
+            evidence_pack = await collection_service.collect_evidence(structured_data)
             
             logger.info(f"[{request_id}] Collected {len(evidence_pack)} high-quality evidence items.")
             
@@ -160,25 +168,44 @@ class OrchestratorService:
                     "stage": 1,
                     "name": "전처리",
                     "status": "processing",
-                    "description": "입력 텍스트 정제 및 문장 분리 중...",
+                    "description": "입력 텍스트 정제, Claim 추출, Baseline 조회 중...",
                     "icon": "🔧"
                 })
             
-            clean_data = await preprocessing_service.clean_content(url=url, text=text)
-            cleaned_text = clean_data.get("full_text", "")
-            sentences = clean_data.get("sentences", [])
+            # 구조화된 데이터 생성 (Claim, Baseline, 메타데이터 포함)
+            structured_data = await preprocessing_service.clean_content(
+                url=url, 
+                text=text,
+                request_id=request_id
+            )
+            cleaned_text = structured_data.get("full_text", "")
+            sentences = structured_data.get("sentences", [])
+            extracted_claims = structured_data.get("extracted_claims", [])
             
             if not cleaned_text:
                 raise ValueError("Preprocessed text is empty.")
             
             if websocket:
+                # Stage 1 완료: Claims 상세 정보 전송
+                claims_detail = []
+                for c in extracted_claims[:5]:  # 최대 5개
+                    claims_detail.append({
+                        "id": c.get("id"),
+                        "text": c.get("text", "")[:100],
+                        "type": c.get("claim_type", "unknown"),
+                        "verifiability": c.get("verifiability", "medium"),
+                        "baseline": c.get("wiki_baseline", "")[:150] if c.get("wiki_baseline") else ""
+                    })
+                
                 await websocket.send_json({
                     "type": "progress",
                     "stage": 1,
                     "status": "completed",
                     "result": {
                         "sentences_count": len(sentences),
-                        "text_length": len(cleaned_text)
+                        "text_length": len(cleaned_text),
+                        "claims_count": len(extracted_claims),
+                        "claims": claims_detail
                     }
                 })
             
@@ -211,15 +238,30 @@ class OrchestratorService:
                     "icon": "📚"
                 })
             
-            evidence_pack = await collection_service.collect_evidence(cleaned_text)
+            # collect_evidence에 websocket 전달하여 실시간 업데이트 가능하도록
+            evidence_pack, generated_queries = await collection_service.collect_evidence_with_progress(
+                structured_data, 
+                websocket=websocket
+            )
             
             if websocket:
+                # Stage 3 완료: Evidence 상세 정보 전송
+                evidence_detail = []
+                for e in evidence_pack[:5]:
+                    evidence_detail.append({
+                        "source": e.get("source", "Unknown"),
+                        "title": e.get("title", "")[:80],
+                        "score": e.get("score", 0)
+                    })
+                
                 await websocket.send_json({
                     "type": "progress",
                     "stage": 3,
                     "status": "completed",
                     "result": {
-                        "evidence_count": len(evidence_pack)
+                        "evidence_count": len(evidence_pack),
+                        "evidence": evidence_detail,
+                        "queries": generated_queries[:6] if generated_queries else []
                     }
                 })
             

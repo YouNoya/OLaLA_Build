@@ -22,7 +22,6 @@ services:
       - .env
     depends_on:
       - db
-      - ollama
     volumes:
       - .:/app
     extra_hosts:

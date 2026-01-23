@@ -14,6 +14,8 @@ class Settings(BaseSettings):
 
     MAX_REWORK_LIMIT: int = 3
 
+    # OpenAI API (Optional)
+    OPENAI_API_KEY: str | None = None
 
 
     # Naver Search
